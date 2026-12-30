@@ -1,4 +1,5 @@
 //! Editor-independent ArkTS additions, parsed with the local OXC ArkTS parser.
+mod decorators;
 mod json5;
 mod permissions;
 
@@ -7,8 +8,8 @@ pub use permissions::{permissions, Permission};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, AssignmentExpression, CallExpression, Expression, ObjectPropertyKind,
-    StaticMemberExpression, StringLiteral,
+    Argument, AssignmentExpression, CallExpression, Class, Expression, MethodDefinition,
+    ObjectPropertyKind, PropertyDefinition, StaticMemberExpression, StringLiteral, StructStatement,
 };
 use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
@@ -32,15 +33,43 @@ pub struct Document {
     pub resource_calls: Vec<ResourceCall>,
     pub bindings: Vec<Span>,
     pub strings: Vec<ResourceCall>,
+    pub decorator_diagnostics: Vec<Value>,
 }
 
 #[derive(Default)]
 struct Calls {
+    decorators: decorators::Checks,
     resources: Vec<ResourceCall>,
     bindings: Vec<Span>,
     strings: Vec<ResourceCall>,
 }
 impl<'a> Visit<'a> for Calls {
+    fn visit_struct_statement(&mut self, node: &StructStatement<'a>) {
+        let outer = self.decorators.enter(&node.decorators, true);
+        walk::walk_struct_statement(self, node);
+        self.decorators.owner = outer;
+    }
+    fn visit_class(&mut self, node: &Class<'a>) {
+        let outer = self.decorators.enter(&node.decorators, false);
+        walk::walk_class(self, node);
+        self.decorators.owner = outer;
+    }
+    fn visit_property_definition(&mut self, node: &PropertyDefinition<'a>) {
+        let member = if node.r#static {
+            decorators::Member::Static
+        } else {
+            decorators::Member::Property {
+                initialized: node.value.is_some(),
+            }
+        };
+        self.decorators.member(&node.decorators, member);
+        walk::walk_property_definition(self, node);
+    }
+    fn visit_method_definition(&mut self, node: &MethodDefinition<'a>) {
+        self.decorators
+            .member(&node.decorators, decorators::Member::Method(node.kind));
+        walk::walk_method_definition(self, node);
+    }
     fn visit_string_literal(&mut self, value: &StringLiteral<'a>) {
         self.strings.push(ResourceCall {
             value: value.value.as_str().unwrap_or_default().to_string(),
@@ -75,8 +104,9 @@ impl Document {
         let mut calls = Calls::default();
         calls.visit_program(&parsed.program);
         Self {
-            text,
             resource_calls: calls.resources,
+            decorator_diagnostics: calls.decorators.diagnostics(&text),
+            text,
             bindings: calls.bindings,
             strings: calls.strings,
         }
@@ -187,6 +217,69 @@ impl Document {
         }
         json!(links)
     }
+}
+
+#[derive(Default)]
+pub struct ModuleEdits {
+    pub edits: Vec<Value>,
+    /// Ranges the caller explicitly chose to preserve, e.g. when the source
+    /// and target move together and their relative path stays the same.
+    pub unchanged: Vec<Value>,
+}
+
+/// Rewrite only static module specifiers. OXC records side-effect imports,
+/// type imports and both named and wildcard re-exports, excluding lookalikes
+/// in comments, ordinary strings and templates.
+pub fn module_edits(
+    path: &str,
+    text: &str,
+    mut rewrite: impl FnMut(&str) -> Option<String>,
+) -> ModuleEdits {
+    let mut result = ModuleEdits::default();
+    if !text.contains("import") && !text.contains("export") {
+        return result;
+    }
+    let allocator = Allocator::default();
+    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ets());
+    let parsed = Parser::new(&allocator, text, source_type)
+        .with_options(oxc_parser::ParseOptions {
+            build_module_record: true,
+            ..Default::default()
+        })
+        .parse();
+    let Some(record) = parsed.module_record else {
+        return result;
+    };
+    for (specifier, requests) in &record.requested_modules {
+        let specifier = specifier.as_str();
+        if !specifier.starts_with("./")
+            && !specifier.starts_with("../")
+            && !matches!(specifier, "." | "..")
+        {
+            continue;
+        }
+        let Some(new) = rewrite(specifier) else {
+            continue;
+        };
+        for request in requests {
+            let span = request.span;
+            let Some(quote @ ('\'' | '"')) = span.source_text(text).chars().next() else {
+                continue;
+            };
+            let inner = Span::new(span.start + 1, span.end - 1);
+            if new == specifier {
+                result.unchanged.push(range(text, inner));
+                continue;
+            }
+            let replacement = new
+                .replace('\\', "\\\\")
+                .replace(quote, &format!("\\{quote}"));
+            result
+                .edits
+                .push(json!({"range":range(text,inner), "newText":replacement}));
+        }
+    }
+    result
 }
 
 /// Entries of one `sysResource.js` assignment. Spans point at the property keys so

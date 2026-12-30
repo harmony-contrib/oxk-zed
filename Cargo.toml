@@ -29,7 +29,9 @@ oxc_ast = { git = "https://github.com/ohos-rs/oxc", branch = "ohos" }
 oxc_ast_visit = { git = "https://github.com/ohos-rs/oxc", branch = "ohos" }
 oxc_parser = { git = "https://github.com/ohos-rs/oxc", branch = "ohos" }
 oxc_span = { git = "https://github.com/ohos-rs/oxc", branch = "ohos" }
+tsrs_ast = { git = "https://github.com/ohos-rs/tsrs", branch = "ohos" }
 tsrs_core = { git = "https://github.com/ohos-rs/tsrs", branch = "ohos" }
+tsrs_scanner = { git = "https://github.com/ohos-rs/tsrs", branch = "ohos" }
 tsrs_lsp = { git = "https://github.com/ohos-rs/tsrs", branch = "ohos" }
 tsrs_ls = { git = "https://github.com/ohos-rs/tsrs", branch = "ohos" }
 tsrs_lsproto = { git = "https://github.com/ohos-rs/tsrs", branch = "ohos" }

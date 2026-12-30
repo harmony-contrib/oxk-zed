@@ -1,6 +1,10 @@
 //! A native tsrs host with SDK-aware virtual configuration. No editor or Node dependency.
+mod documentation;
 mod filesystem;
+mod hierarchy;
 mod middleware;
+mod modules;
+mod rename;
 mod transport;
 
 pub use filesystem::SdkFileSystem;
