@@ -148,7 +148,7 @@ Other applications can use the same git dependencies. The OXC/tsrs crates are no
 | Dependency | Source | Revision |
 | --- | --- | --- |
 | OXC | `https://github.com/ohos-rs/oxc` (`ohos`) | `37a22a93cd6ebe8474829765093cb908f0b9d299` |
-| tsrs | `https://github.com/ohos-rs/tsrs` (`ohos`) | `76821f29391334b13edeba56135ee60c7b562821` |
+| tsrs | `https://github.com/ohos-rs/tsrs` (`ohos`) | `6dcb3958c383a078feabfb492d58e9099e74d735` |
 
 `cargo update` refreshes both to the latest commits on `ohos`.
 
