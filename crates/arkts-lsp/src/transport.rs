@@ -97,6 +97,25 @@ impl<R: Read> SdkReader<R> {
                     self.pending.push_back(serde_json::to_vec(&json!({"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":changes}})).unwrap());
                 }
             }
+            Some("workspace/didChangeWatchedFiles") => {
+                if let Some(changes) = message["params"]["changes"].as_array_mut() {
+                    if changes
+                        .iter()
+                        .filter_map(|change| change["uri"].as_str())
+                        .any(|uri| {
+                            uri.ends_with("/build-profile.json5")
+                                || uri.ends_with("/oh-package.json5")
+                                || uri.ends_with("/module.json5")
+                        })
+                    {
+                        let (options, _) = self.fs.configuration();
+                        let configs = self.fs.configure(options, None)?;
+                        changes.extend(configs.iter().map(|path| json!({
+                            "uri": tsrs_ls::lsconv::file_name_to_document_uri(&path.to_string_lossy()).0, "type":2
+                        })));
+                    }
+                }
+            }
             Some("workspace/didChangeWorkspaceFolders") => {
                 let (options, mut roots) = self.fs.configuration();
                 let event = &message["params"]["event"];
@@ -147,6 +166,7 @@ impl<R: Read> SdkReader<R> {
             None
         };
         self.state.lock().unwrap().observe(message)?;
+        crate::hierarchy::route(message)?;
         if let Some("textDocument/didOpen" | "textDocument/didChange") = message["method"].as_str()
         {
             if let Some(uri) = message

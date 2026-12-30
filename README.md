@@ -107,7 +107,11 @@ The SDK adapter loads ets-loader's ArkUI grammar, component declarations, and SD
 
 The host adds:
 
-- SDK ArkTS restriction diagnostics, reusing the current Program and checker leases.
+- Go to implementation and type definition, incoming and outgoing calls, and type hierarchy. As in DevEco, supertypes follow direct base types, while subtypes include direct `extends` and `implements` declarations. You can also prepare a hierarchy from a variable with a resolved class or interface type.
+- OHPM package resolution and `@module:name` imports for workspace modules listed in `build-profile.json5`. The host reads the module name from `src/main/module.json5` and entry points from `oh-package.json5` (`types`, `typings`, `main`, then the module index). Explicit compiler paths take precedence. Module manifests are refreshed on watched-file notifications.
+- SDK ArkTS restriction diagnostics, reusing the current Program and checker leases. OXC checks ArkUI state decorator placement and combinations, including V1/V2 mixing, `@Param` with `@Once` or `@Require`, and `@Trace` in `@ObservedV2` classes.
+- SDK metadata in hover and resolved completion documentation, including system capabilities, permissions, API versions, model restrictions and replacement APIs.
+- Relative import and re-export edits on `workspace/willRenameFiles` for `.ets`. This operation also checks unopened workspace sources, skips dependency and build directories, and keeps extension and `index` spelling.
 - OXC-parsed `$r` completion, definition, missing-resource diagnostics, and media previews.
 - `module.json5` / `app.json5` `$type:name` completion, diagnostics and definitions, path completion and document links, plus `requestPermissions` completion and hover.
 - `$$this` documentation and checking through a position-preserving compiler view.
@@ -115,6 +119,8 @@ The host adds:
 - UTF-16 edits, resource watcher refresh, and SDK configuration refresh.
 
 Resource completion uses an explicit replacement, including inside an existing name. OXC identifies `$$this` expressions before normalization, preserving strings and comments. Whole-document and range formatting are delegated to `oxk-formatter`.
+
+Virtual projects load open files and their imports. Navigation searches the loaded program. Use an explicit `tsconfig.json` with `include` when navigation should find unrelated unopened files. Module resolution uses source or declaration files from workspace modules and installed packages. It does not extract HAR or HSP archives.
 
 Current boundaries: resource scope follows module directories and shared `AppScope`; complex build-profile product/target filtering and dependency HAR resources under `oh_modules` are not implemented. Reverse navigation from `resources/element/*.json` back to `$r`/`module.json5` call sites is not implemented. Diagnostics come from tsrs rather than DevEco's TypeScript build, so wording can differ.
 
@@ -142,7 +148,7 @@ Other applications can use the same git dependencies. The OXC/tsrs crates are no
 | Dependency | Source | Revision |
 | --- | --- | --- |
 | OXC | `https://github.com/ohos-rs/oxc` (`ohos`) | `37a22a93cd6ebe8474829765093cb908f0b9d299` |
-| tsrs | `https://github.com/ohos-rs/tsrs` (`ohos`) | `5f00a38392dcb012bb62727131dea34554da62d2` |
+| tsrs | `https://github.com/ohos-rs/tsrs` (`ohos`) | `76821f29391334b13edeba56135ee60c7b562821` |
 
 `cargo update` refreshes both to the latest commits on `ohos`.
 

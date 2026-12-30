@@ -1,3 +1,4 @@
+use crate::hierarchy;
 use arkts_services::{Document, Json5Document, ResourceIndex};
 use serde_json::{json, Value};
 use std::{
@@ -111,7 +112,17 @@ impl HostState {
             && (needs_document
                 || matches!(
                     method,
-                    Some("initialize" | "shutdown" | "codeAction/resolve" | "documentLink/resolve")
+                    Some(
+                        "initialize"
+                            | "shutdown"
+                            | "codeAction/resolve"
+                            | "documentLink/resolve"
+                            | hierarchy::PREPARE
+                            | hierarchy::SUPERS
+                            | hierarchy::SUBS
+                            | "workspace/willRenameFiles"
+                            | "completionItem/resolve"
+                    )
                 ))
         {
             let uri = message
@@ -137,11 +148,18 @@ impl HostState {
             Some("$/cancelRequest") => {
                 let id = params["id"].to_string();
                 // tsrs still sends the protocol response; canceled requests no longer need
-                // host additions or their old document. Keep session lifecycle bookkeeping.
+                // host additions or their old document. Keep lifecycle bookkeeping and
+                // the method needed to translate a completed native hierarchy query.
                 if self.requests.get(&id).is_some_and(|request| {
                     !matches!(
                         request.message["method"].as_str(),
-                        Some("initialize" | "shutdown")
+                        Some(
+                            "initialize"
+                                | "shutdown"
+                                | hierarchy::PREPARE
+                                | hierarchy::SUPERS
+                                | hierarchy::SUBS
+                        )
                     )
                 }) {
                     self.requests.remove(&id);
@@ -381,6 +399,17 @@ impl<W: Write> SdkWriter<W> {
                     .pointer_mut("/result/capabilities")
                     .and_then(Value::as_object_mut)
                 {
+                    capabilities.insert("typeHierarchyProvider".into(), json!(true));
+                    if let Some(filters) = capabilities
+                        .get_mut("workspace")
+                        .and_then(|w| w.pointer_mut("/fileOperations/willRename/filters"))
+                        .and_then(Value::as_array_mut)
+                    {
+                        let ets = json!({"scheme":"file","pattern":{"glob":"**/*.ets"}});
+                        if !filters.contains(&ets) {
+                            filters.push(ets);
+                        }
+                    }
                     capabilities.remove("documentFormattingProvider");
                     capabilities.remove("documentRangeFormattingProvider");
                     capabilities.insert(
@@ -399,6 +428,39 @@ impl<W: Write> SdkWriter<W> {
                     }
                 }
                 message["result"]["serverInfo"]["name"] = json!("arkts-lsp (tsrs + oxc)");
+            }
+            Some("workspace/willRenameFiles") => {
+                if let Some(server) = self.server.get().and_then(Weak::upgrade) {
+                    let (roots, document_changes) = {
+                        let state = self.state.lock().unwrap();
+                        (
+                            state.roots.clone(),
+                            tsrs_ls::client_supports_document_changes(&state.context),
+                        )
+                    };
+                    crate::rename::supplement(
+                        server.session().shared_fs().as_ref(),
+                        &roots,
+                        &request["params"],
+                        &mut message["result"],
+                        document_changes,
+                    );
+                }
+            }
+            Some(hierarchy::PREPARE | hierarchy::SUPERS | hierarchy::SUBS) => {
+                let ctx = self.state.lock().unwrap().context.clone();
+                message["result"] =
+                    self.server
+                        .get()
+                        .and_then(Weak::upgrade)
+                        .map_or(Value::Null, |s| {
+                            hierarchy::result(
+                                &s.session().snapshot(),
+                                &ctx,
+                                &request,
+                                &message["result"],
+                            )
+                        });
             }
             Some("textDocument/diagnostic") => {
                 if let Some(uri) = request
@@ -451,12 +513,37 @@ impl<W: Write> SdkWriter<W> {
                 }
             }
         }
-        if request["method"] == "textDocument/hover" {
-            if let Some(value) = message.pointer_mut("/result/contents/value") {
-                if let Some(text) = value.as_str() {
-                    *value = json!(text.replace("```typescript\n", "```ets\n"));
+        match request["method"].as_str() {
+            Some("textDocument/hover") => {
+                if let Some(contents) = message.pointer_mut("/result/contents") {
+                    if let Some(Value::String(text)) = contents.get_mut("value") {
+                        *text = text.replace("```typescript\n", "```ets\n");
+                    }
+                    crate::documentation::render(contents);
                 }
             }
+            Some("completionItem/resolve") => {
+                if let Some(docs) = message.pointer_mut("/result/documentation") {
+                    crate::documentation::render(docs);
+                }
+            }
+            Some("textDocument/completion") => {
+                let result = &mut message["result"];
+                let list = if result.is_array() {
+                    Some(result)
+                } else {
+                    result.get_mut("items")
+                };
+                if let Some(Value::Array(items)) = list {
+                    for docs in items
+                        .iter_mut()
+                        .filter_map(|item| item.get_mut("documentation"))
+                    {
+                        crate::documentation::render(docs);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -482,7 +569,11 @@ impl<W: Write> SdkWriter<W> {
             let extra = if let Some(json5) = &json5 {
                 state.resources.json5_diagnostics(json5, &file)
             } else if let Some(document) = &document {
-                state.resources.diagnostics(document, &file)
+                let mut extra = state.resources.diagnostics(document, &file);
+                if file.extension().is_some_and(|ext| ext == "ets") && !uri.ends_with(".d.ets") {
+                    extra.extend(document.decorator_diagnostics.iter().cloned());
+                }
+                extra
             } else {
                 Vec::new()
             };
@@ -674,7 +765,7 @@ mod tests {
                 "textDocument":{"uri":uri}
             }}))
             .unwrap();
-        assert!(state.json5_documents.get(uri).is_none());
+        assert!(!state.json5_documents.contains_key(uri));
     }
 
     struct DiagnosticFixture {

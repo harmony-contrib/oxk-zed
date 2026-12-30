@@ -1,7 +1,7 @@
 use arkts_sdk::SdkConfig;
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::SystemTime,
@@ -14,7 +14,7 @@ const SDK_BASE: &str = ".arkts-lsp-sdk.json";
 struct Configuration {
     roots: Vec<PathBuf>,
     open_files: BTreeSet<PathBuf>,
-    sdk: SdkConfig,
+    projects: BTreeMap<PathBuf, SdkConfig>,
     options: Value,
 }
 
@@ -55,7 +55,18 @@ impl SdkFileSystem {
         if let Some(roots) = roots {
             state.roots = roots;
         }
-        state.sdk = sdk;
+        state.projects = state
+            .roots
+            .iter()
+            .map(|root| {
+                let mut project = sdk.clone();
+                if let Some(mut defaults) = crate::modules::options(self.inner.as_ref(), root) {
+                    arkts_sdk::merge(&mut defaults, &project.compiler_options);
+                    project.compiler_options = defaults;
+                }
+                (root.clone(), project)
+            })
+            .collect();
         state.options = options;
         Ok(state
             .roots
@@ -94,73 +105,52 @@ impl SdkFileSystem {
     }
 
     fn is_virtual(&self, path: &str, state: &Configuration) -> bool {
-        (!state
-            .sdk
-            .compiler_options
-            .as_object()
-            .is_none_or(|o| o.is_empty())
-            || !state.sdk.declarations.is_empty())
-            && state.roots.iter().any(|root| {
-                root.join(SDK_BASE) == Path::new(path)
-                    || (root.join("tsconfig.json") == Path::new(path)
-                        && !root
-                            .join("jsconfig.json")
-                            .to_str()
-                            .is_some_and(|name| self.inner.file_exists(name)))
-            })
-    }
-
-    fn in_workspace(&self, path: &str, state: &Configuration) -> bool {
-        state
-            .roots
-            .iter()
-            .any(|root| Path::new(path).starts_with(root))
-            && !state
-                .sdk
-                .sdk_root
-                .as_ref()
-                .is_some_and(|root| Path::new(path).starts_with(root))
+        let path = Path::new(path);
+        let Some(root) = path.parent() else {
+            return false;
+        };
+        state.projects.get(root).is_some_and(has_defaults)
+            && (root.join(SDK_BASE) == path
+                || (root.join("tsconfig.json") == path
+                    && !root
+                        .join("jsconfig.json")
+                        .to_str()
+                        .is_some_and(|name| self.inner.file_exists(name))))
     }
 
     fn adapt_project(
         &self,
-        path: &str,
+        root: &Path,
+        sdk: &SdkConfig,
         text: &str,
         state: &Configuration,
     ) -> Result<String, String> {
         let parsed = arkts_sdk::parse_config(text)?;
-        if parsed.get("extends").is_none()
-            || (state
-                .sdk
-                .compiler_options
-                .as_object()
-                .is_none_or(|o| o.is_empty())
-                && state.sdk.declarations.is_empty())
-        {
-            return state.sdk.adapt_tsconfig(text, &state.options);
+        if parsed.get("extends").is_none() || !has_defaults(sdk) {
+            return sdk.adapt_tsconfig(text, &state.options);
         }
         // Let tsrs resolve inheritance. SDK defaults form the lowest-priority base;
         // placing those defaults directly in the child would override project bases.
-        let mut sdk = state.sdk.clone();
+        let mut sdk = sdk.clone();
         sdk.compiler_options = json!({});
         let mut adapted: Value = serde_json::from_str(&sdk.adapt_tsconfig(text, &state.options)?)
             .map_err(|e| e.to_string())?;
-        if let Some(root) = state
-            .roots
-            .iter()
-            .filter(|root| Path::new(path).starts_with(root))
-            .max_by_key(|root| root.components().count())
-        {
-            let mut bases = vec![json!(root.join(SDK_BASE))];
-            match adapted["extends"].clone() {
-                Value::String(base) => bases.push(json!(base)),
-                Value::Array(base) => bases.extend(base),
-                _ => return Err("tsconfig extends must be a string or array".into()),
-            }
-            adapted["extends"] = json!(bases);
+        let mut bases = vec![json!(root.join(SDK_BASE))];
+        match adapted["extends"].clone() {
+            Value::String(base) => bases.push(json!(base)),
+            Value::Array(base) => bases.extend(base),
+            _ => return Err("tsconfig extends must be a string or array".into()),
         }
+        adapted["extends"] = json!(bases);
         serde_json::to_string(&adapted).map_err(|e| e.to_string())
     }
+}
+
+fn has_defaults(sdk: &SdkConfig) -> bool {
+    !sdk.compiler_options
+        .as_object()
+        .is_none_or(|o| o.is_empty())
+        || !sdk.declarations.is_empty()
 }
 
 impl FS for SdkFileSystem {
@@ -175,18 +165,31 @@ impl FS for SdkFileSystem {
         if Path::new(path).file_name().is_some_and(|s| s == SDK_BASE)
             && self.is_virtual(path, &state)
         {
-            return Some(json!({"compilerOptions":state.sdk.compiler_options}).to_string());
+            let sdk = state.projects.get(Path::new(path).parent()?)?;
+            return Some(json!({"compilerOptions":sdk.compiler_options}).to_string());
         }
         let original = self.inner.read_file(path);
         if Path::new(path)
             .file_name()
             .is_some_and(|s| s == "tsconfig.json" || s == "jsconfig.json")
-            && self.in_workspace(path, &state)
         {
+            let Some((root, sdk)) = state
+                .projects
+                .iter()
+                .filter(|(root, _)| Path::new(path).starts_with(root))
+                .max_by_key(|(root, _)| root.components().count())
+                .filter(|(_, sdk)| {
+                    !sdk.sdk_root
+                        .as_ref()
+                        .is_some_and(|sdk| Path::new(path).starts_with(sdk))
+                })
+            else {
+                return original;
+            };
             if let Some(text) = original.as_deref() {
                 // A malformed project config must retain tsrs's own diagnostics.
                 return Some(
-                    self.adapt_project(path, text, &state)
+                    self.adapt_project(root, sdk, text, &state)
                         .unwrap_or_else(|_| text.to_string()),
                 );
             }
@@ -200,8 +203,7 @@ impl FS for SdkFileSystem {
                     .iter()
                     .filter(|file| file.starts_with(root))
                     .collect();
-                return state
-                    .sdk
+                return sdk
                     .adapt_tsconfig(
                         &json!({"files":files,"include":[]}).to_string(),
                         &state.options,

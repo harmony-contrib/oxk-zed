@@ -9,7 +9,9 @@ description = "Embeddable native ArkTS language server powered by tsrs"
 arkts-sdk = { path = "../arkts-sdk" }
 arkts-services = { path = "../arkts-services" }
 serde_json.workspace = true
+tsrs_ast.workspace = true
 tsrs_core.workspace = true
+tsrs_scanner.workspace = true
 tsrs_lsp.workspace = true
 tsrs_ls.workspace = true
 tsrs_lsproto.workspace = true

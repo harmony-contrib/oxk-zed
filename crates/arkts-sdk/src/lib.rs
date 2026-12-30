@@ -1,7 +1,7 @@
 //! SDK configuration shared by Zed and native language-service hosts.
 use serde_json::{json, Map, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -236,6 +236,21 @@ impl SdkConfig {
                     .remove(key);
             }
             let path = |p: PathBuf| p.to_string_lossy().replace('\\', "/");
+            // tsrs checks the SDK module allowlist after normal path resolution.
+            // Keep @kit.* and its transitive imports visible when a project
+            // supplies its own paths["*"], without making them ambient globals.
+            let api_dirs = [ets.join("api"), ets.join("kits"), ets.join("arkts")];
+            let mut system_modules = BTreeSet::new();
+            for dir in &api_dirs {
+                if dir.is_dir() {
+                    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+                        let entry = entry.map_err(|e| e.to_string())?;
+                        if is_declaration(&entry.path()) {
+                            system_modules.insert(entry.file_name().to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
             merge(
                 &mut config.compiler_options,
                 &json!({
@@ -246,9 +261,10 @@ impl SdkConfig {
                     "compatibleSdkVersion": 20, "compatibleSdkVersionStage": "beta2",
                     "alwaysStrict": true, "mixCompile": true, "tsImportSendableEnable": true,
                     "useUnknownInCatchVariables": false, "baseUrl": path(ets.clone()),
-                    "paths": {"*": [path(ets.join("api/*")), path(ets.join("kits/*")), path(ets.join("arkts/*"))],
+                    "paths": {"*": api_dirs.each_ref().map(|dir| path(dir.join("*"))),
                               "@internal/full/*": [path(ets.join("api/@internal/full/*"))]},
-                    "ohSdkConfigs": [{"apiPaths": [path(ets.join("api")), path(ets.join("kits")), path(ets.join("arkts"))]}]
+                    "ohSdkConfigs": [{"apiPaths": api_dirs.map(path)}],
+                    "ohSystemModules": system_modules
                 }),
             );
             if config
